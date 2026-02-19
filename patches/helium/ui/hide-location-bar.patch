@@ -1,0 +1,232 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -1370,6 +1370,10 @@ inline constexpr char kShowExtensionsBut
+ inline constexpr char kShowMenuButton[] = "helium.browser.show_menu_button";
+
++// A boolean pref set to true if the Location Bar should be visible on the
++// toolbar. Only effective in vertical tab mode.
++inline constexpr char kShowLocationBar[] = "helium.browser.show_location_bar";
++
+ // A boolean pref set to true if Gemini integration be enabled. This is managed
+ // by enterprise policy.
+ inline constexpr char kGeminiSettings[] = "browser.gemini_settings";
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -137,6 +137,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref(prefs::kShowMenuButton, true);
+
++  registry->RegisterBooleanPref(prefs::kShowLocationBar, true);
+   registry->RegisterInt64Pref(prefs::kDefaultBrowserLastDeclined, 0);
+   registry->RegisterBooleanPref(prefs::kWebAppCreateOnDesktop, true);
+   registry->RegisterBooleanPref(prefs::kWebAppCreateInAppsMenu, true);
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -254,6 +254,9 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::prefs::kShowMenuButton] =
+       settings_api::PrefType::kBoolean;
+
++  (*s_allowlist)[::prefs::kShowLocationBar] =
++      settings_api::PrefType::kBoolean;
++
+   // Appearance settings.
+   (*s_allowlist)[::prefs::kCurrentThemeID] = settings_api::PrefType::kString;
+   (*s_allowlist)[::prefs::kPinnedActions] = settings_api::PrefType::kList;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -18,6 +18,7 @@
+ #include "ui/views/accessible_pane_view.h"
++#include "ui/views/focus/focus_manager.h"
+ #include "ui/views/controls/button/menu_button.h"
+
+ class BrowserView;
+@@ -92,7 +93,8 @@ class ToolbarView : public views::Access
+                     public views::AnimationDelegateViews,
+                     public TabStripModelObserver,
+                     public AppMenuIconController::Delegate,
+-                    public ToolbarButtonProvider {
++                    public ToolbarButtonProvider,
++                    public views::FocusChangeListener {
+  public:
+   // Types of display mode this toolbar can have.
+   enum class DisplayMode {
+@@ -287,6 +289,18 @@ class ToolbarView : public views::Access
+
+   void OnShowMenuButtonChanged();
+
++  void OnShowLocationBarChanged();
++  bool ShouldShowLocationBar() const;
++
++  // views::FocusChangeListener:
++  void OnWillChangeFocus(views::View* focused_before,
++                         views::View* focused_now) override;
++  void OnDidChangeFocus(views::View* focused_before,
++                        views::View* focused_now) override;
++
++  void AddedToWidget() override;
++  void RemovedFromWidget() override;
++
+   void OnTouchUiChanged();
+
+   void UpdateClipPath(int leading_corner_radius, int trailing_corner_radius);
+@@ -367,6 +381,8 @@ class ToolbarView : public views::Access
+
+   BooleanPrefMember show_menu_button_;
+
++  BooleanPrefMember show_location_bar_;
++
+   BooleanPrefMember show_chrome_labs_button_;
+
+   // The display mode used when laying out the toolbar.
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -565,6 +565,14 @@ void ToolbarView::Init() {
+     app_menu_button_->SetVisible(show_menu_button_.GetValue());
+   }
+
++  show_location_bar_.Init(
++      prefs::kShowLocationBar, prefs,
++      base::BindRepeating(&ToolbarView::OnShowLocationBarChanged,
++                          base::Unretained(this)));
++  if (location_bar_) {
++    location_bar_->SetVisible(ShouldShowLocationBar());
++  }
++
+   InitLayout();
+
+   auto flex_preferred = views::FlexSpecification(
+@@ -1196,6 +1204,8 @@ void ToolbarView::UpdateToolbarLayout()
+     extensions_container_->GetAnimatingLayoutManager(),
+         kExtensionsFlexOrder));
+   }
++
++  OnShowLocationBarChanged();
+
+   InvalidateLayout();
+ }
+@@ -1294,6 +1304,46 @@ void ToolbarView::OnShowMenuButtonChange
+   InvalidateLayout();
+ }
+
++void ToolbarView::OnShowLocationBarChanged() {
++  if (location_bar_) {
++    location_bar_->SetVisible(ShouldShowLocationBar());
++    InvalidateLayout();
++  }
++}
++
++bool ToolbarView::ShouldShowLocationBar() const {
++  if (show_location_bar_.GetValue()) {
++    return true;
++  }
++  // Only hide in vertical tab mode.
++  return !browser_view_->ShouldDrawVerticalTabStrip();
++}
++
++void ToolbarView::OnWillChangeFocus(views::View* focused_before,
++                                     views::View* focused_now) {}
++
++void ToolbarView::OnDidChangeFocus(views::View* focused_before,
++                                    views::View* focused_now) {
++  // If the location bar is temporarily visible (pref says hide but it's
++  // visible due to Ctrl+L), hide it when focus leaves the location bar.
++  // Note: focused_now can be nullptr when focus leaves the window entirely.
++  if (location_bar_ && location_bar_->GetVisible() &&
++      !ShouldShowLocationBar() && !location_bar_->Contains(focused_now)) {
++    location_bar_->SetVisible(false);
++    InvalidateLayout();
++  }
++}
++
++void ToolbarView::AddedToWidget() {
++  views::AccessiblePaneView::AddedToWidget();
++  if (auto* fm = GetFocusManager()) {
++    fm->AddFocusChangeListener(this);
++  }
++}
++
++void ToolbarView::RemovedFromWidget() {
++  if (auto* fm = GetFocusManager()) {
++    fm->RemoveFocusChangeListener(this);
++  }
++  views::AccessiblePaneView::RemovedFromWidget();
++}
++
+ void ToolbarView::OnTouchUiChanged() {
+   if (display_mode_ == DisplayMode::kNormal) {
+     // Update the internal margins for touch layout.
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -570,6 +570,14 @@ int LocationBarView::GetBorderRadius() c
+ }
+
+ void LocationBarView::FocusLocation(bool is_user_initiated) {
++  // If the location bar is hidden (by user pref), temporarily show it
++  // so the user can type a URL. ToolbarView will hide it on blur via
++  // its FocusChangeListener.
++  if (!GetVisible()) {
++    SetVisible(true);
++    if (parent()) {
++      parent()->InvalidateLayout();
++    }
++  }
+   omnibox_view_->SetFocus(is_user_initiated);
+ }
+
+--- a/chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.cc
++++ b/chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.cc
+@@ -222,6 +222,7 @@ void PinnedToolbarActionsModel::ResetToD
+   pref_service_->ClearPref(prefs::kShowAvatarButton);
+   pref_service_->ClearPref(prefs::kShowExtensionsButton);
+   pref_service_->ClearPref(prefs::kShowMenuButton);
++  pref_service_->ClearPref(prefs::kShowLocationBar);
+   pref_service_->ClearPref(prefs::kPinnedActions);
+ }
+
+@@ -246,8 +247,11 @@ bool PinnedToolbarActionsModel::IsDefaul
+   const bool menu_is_default =
+       pref_service_->GetDefaultPrefValue(prefs::kShowMenuButton)
+           ->GetBool() == pref_service_->GetBoolean(prefs::kShowMenuButton);
++  const bool location_bar_is_default =
++      pref_service_->GetDefaultPrefValue(prefs::kShowLocationBar)
++          ->GetBool() == pref_service_->GetBoolean(prefs::kShowLocationBar);
+   return action_are_default && home_is_default && forward_is_default &&
+          back_is_default && reload_is_default && avatar_is_default &&
+-         extensions_is_default && menu_is_default;
++         extensions_is_default && menu_is_default && location_bar_is_default;
+ }
+
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -294,6 +294,9 @@
+   <message name="IDS_SETTINGS_TAB_STRIP_RIGHT_ALIGN" desc="Label for the toggle that displays vertical tabs on the right side of the browser window.">
+     Show vertical tabs on right side
+   </message>
++  <message name="IDS_SETTINGS_SHOW_LOCATION_BAR" desc="Label for the toggle that shows or hides the address bar when using vertical tabs.">
++    Show address bar
++  </message>
+   <message name="IDS_SETTINGS_SHOW_HOME_BUTTON" desc="Label for the checkbox which enables or disables showing the home button in the toolbar.">
+     Show home button
+   </message>
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -531,6 +531,7 @@ void AddAppearanceStrings(content::WebUI
+       {"browserLayoutVertical", IDS_SETTINGS_BROWSER_LAYOUT_VERTICAL},
+       {"tabStripRightAlign", IDS_SETTINGS_TAB_STRIP_RIGHT_ALIGN},
++      {"showLocationBar", IDS_SETTINGS_SHOW_LOCATION_BAR},
+       {"showHomeButton", IDS_SETTINGS_SHOW_HOME_BUTTON},
+       {"showBookmarksBar", IDS_SETTINGS_SHOW_BOOKMARKS_BAR},
+       {"tabStripPosition", IDS_SETTINGS_TAB_STRIP_POSITION},
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html
+@@ -116,6 +116,12 @@
+               label="$i18n{tabStripRightAlign}">
+           </settings-toggle-button>
++          <settings-toggle-button
++              hidden="[[!showVerticalRightAlignSetting_(
++                  prefs.helium.browser.layout.value)]]"
++              pref="{{prefs.helium.browser.show_location_bar}}"
++              label="$i18n{showLocationBar}">
++          </settings-toggle-button>
+         </div>
+
+         <div
